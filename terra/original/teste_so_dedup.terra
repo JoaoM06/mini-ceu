@@ -1,0 +1,266 @@
+#include "/app/terrac/TerraNet.defs"
+
+/* ===========================================================================
+ * routing_tree.terra  —  ESQUELETO DO DESAFIO (versão didática)
+ * ---------------------------------------------------------------------------
+ * A ideia, em quatro passos:
+ *
+ *   1) O nó 11 é a RAIZ. O programa se divide logo no começo: a raiz dispara o
+ *      flood; todos os outros esperam ser alcançados por ele.
+ *   2) FLOOD — num laço de recepção SÓ para o tipo SETUP (o `await RECEIVE`
+ *      aceita filtro por tipo, e os dados têm o seu próprio laço em paralelo).
+ *      Quem recebe o anúncio adota como PAI o PRIMEIRO que o alcançou, e guarda a própria
+ *      PROFUNDIDADE (`myHops`) — o pai não depende dela, mas o seu escalonamento pode
+ *      e repassa o anúncio em broadcast. O pai da raiz é a basestation (nó 1).
+ *      Antes de repassar, cada nó espera um tempo ALEATÓRIO: sem isso, todos os
+ *      irmãos repassam no mesmo instante e as transmissões colidem.
+ *   3) DADOS — com pai definido, cada nó lê o sensor periodicamente e põe o
+ *      envio NA FILA. Mensagem que chega de um filho também vai para a fila,
+ *      re-endereçada ao pai: é o roteamento salto a salto.
+ *   4) FILA — um laço interno drena a fila até o fim, um envio por vez; quando
+ *      ela esvazia, o laço externo dorme esperando chegar trabalho novo. Entre
+ *      um envio e o próximo há uma pausa, para não saturar o rádio.
+ *
+ * O QUE É SEU, E VALE A NOTA: o *escalonamento* dos envios. O esqueleto entrega
+ * o encanamento funcionando, e de propósito ele é INGÊNUO nos pontos marcados
+ * com >>> ... <<<. É ali que a solução de vocês entra. Você pode criar soluções bem
+ * diferentes, desde que respeite o PERÍODO de 10 s e o CONTRATO DE TELEMETRIA (logo abaixo,
+ * na declaração da mensagem) — é o que mantém a compatibilidade com a avaliação.
+ *
+ * O QUE NÃO É PARA MUDAR na submissão Baseline: o PERÍODO DE GERAÇÃO (ler o
+ * sensor e enfileirar a cada 10 s). É ele que faz as soluções serem comparáveis
+ * — todos carregam a rede com a mesma quantidade de dados. Para experimentar
+ * outro regime, use a submissão Variant.
+ * ===========================================================================
+ */
+
+/* ---- Parâmetros ---------------------------------------------------------- */
+#define ROOT        11      // a raiz da árvore: é ela que dispara o flood
+#define BASESTATION 1       // o nó 1 entrega ao host — é o "pai" da raiz
+#define NO_PARENT   0       // ainda não fui alcançado pelo flood
+
+#define T_SETUP     1       // anúncio do flood
+#define T_DATA      2       // leitura de sensor
+
+#define PERIODO     10s     // período de GERAÇÃO — fixo no Baseline
+#define PAUSA_FILA  50ms    // pausa entre dois envios da fila
+
+/* ---- Escalonamento (solução) --------------------------------------------- */
+#define COLS        9       // base do índice do slot: com 9, IDs de 4x4, 8x8 e 9x9 dão índices únicos
+#define SLOT_MS     120     // largura do slot: maior índice na 9x9 é 80, e 80 x 120 = 9,6 s
+#define PAUSA_RAIZ  55      // ms - a raiz não pode ir abaixo de ~50 (limite da basestation)
+
+/* ---- Formato da mensagem -------------------------------------------------
+ * radioMsg já traz type, source, target e payload. Aqui declaramos os campos
+ * da aplicação, que cabem no payload.
+ *
+ * CONTRATO DE TELEMETRIA — não mude a ordem nem o tipo de origin, seq, temp e gen.
+ * A basestation lê esses quatro para avaliar a solução: `source` vira o ÚLTIMO
+ * SALTO quando a mensagem é roteada, então é `origin` que diz de quem era a
+ * leitura, `seq` que revela buracos (perda) e `gen` que dá a latência. */
+pktype appMsg from radioMsg with
+    var ushort origin;      // [telemetria] quem GEROU a leitura (não muda ao rotear)
+    var ushort seq;         // [telemetria] sequência da leitura NA ORIGEM
+    var ushort temp;        // o valor lido do sensor
+    var ulong  gen;         // [telemetria] getTime() na geração -> latência
+    var ubyte  hops;        // usado no T_SETUP: a que distância da raiz o anunciante está
+end
+
+/* ---- OPCIONAL: envio com confirmação (ACK) e até 3 tentativas -------------
+ * `SEND` entrega ao rádio e pronto: se a mensagem se perder numa colisão,
+ * ninguém fica sabendo. `SEND_ACK` pede confirmação, e `SEND_DONE_ACK` devolve
+ * TRUE/FALSE. Vale a pena? Retry recupera perda, mas cada retentativa é mais
+ * tráfego na mesma rede que já estava congestionada — meçam, não suponham.
+ *
+ * Para experimentar, declarem duas variáveis junto das outras:
+ *
+ *     var ubyte tentativa = 0;
+ *     var ubyte ok        = FALSE;
+ *
+ * e troquem, no consumidor da fila, o par `emit SEND` + `await SEND_DONE` por:
+ *
+ *     tentativa = 0;
+ *     ok        = FALSE;
+ *     loop do
+ *         emit SEND_ACK(outMsg);
+ *         ok = await SEND_DONE_ACK;
+ *         tentativa = tentativa + 1;
+ *         if ok == TRUE then
+ *             break;                  // confirmado: segue para a próxima
+ *         end
+ *         if tentativa >= 3 then
+ *             break;                  // desisto desta e não travo a fila
+ *         end
+ *         await (random() % 100)ms;   // espera antes de tentar de novo
+ *     end
+ *
+ * O ACK diz que o RÁDIO do vizinho recebeu. Quando o vizinho é a basestation, ele
+ * não garante que a mensagem chegou ao computador: veja o aviso da raiz na fila.
+ *
+ * Note o `tentativa >= 3`: sem um teto, uma mensagem para um vizinho que sumiu
+ * prenderia a fila para sempre — e toda a subárvore atrás dela pararia.
+ *
+ * >>> E ATENÇÃO: é AQUI que nasce a REPETIÇÃO, o terceiro problema do enunciado.
+ * O vizinho recebeu a mensagem e respondeu o ACK — mas o ACK se perdeu no
+ * caminho de volta. Para ele, a mensagem chegou; para você, não. Você repete, e
+ * agora ele tem a mesma leitura DUAS VEZES, e a encaminha duas vezes.
+ *
+ * Quem liga o retry precisa, junto, decidir o que fazer com a duplicata: quem
+ * detecta (o remetente? cada salto? a base?) e com o que (a leitura já traz
+ * `origin` e `seq` — juntos eles identificam cada leitura de forma única).
+ * Ligar o retry sem tratar isso troca perda por repetição, e o avaliador conta
+ * as duas. <<<
+ * ------------------------------------------------------------------------- */
+
+/* ---- Estado do nó -------------------------------------------------------- */
+var ushort me     = getNodeId();
+var ushort parent = NO_PARENT;   // o vizinho por onde mando tudo rumo à raiz
+/* A que distância da raiz eu estou. NÃO é usado para escolher o pai — o pai é o primeiro que
+ * me alcança, e ponto. Serve para VOCÊ: dá para escalonar os envios por nível da árvore, e
+ * para isso o nó precisa saber em que nível está. */
+var ubyte  myHops = 0;
+var ushort seqNo  = 0;           // quantas leituras eu já gerei
+var ushort fase   = 0;           // [solução] meu slot dentro do período
+var ushort uOrig = 0;           // [solução v3e] última leitura repassada (origin, seq)
+var ushort uSeq  = 0;
+
+/* Buffers. A fila copia por valor, então dá para reusar a mesma variável. */
+var appMsg rx;        // o que chega do rádio
+var appMsg outMsg;    // o que sai da fila para o rádio
+var appMsg sample;    // minha leitura periódica
+var appMsg beacon;    // o anúncio do flood
+
+/* ---- O DESVIO DO COMEÇO -------------------------------------------------
+ * Aqui o programa se divide: a raiz já nasce sabendo para onde mandar e dispara
+ * o flood; os outros nós seguem direto para o `par` e esperam ser alcançados.
+ * (Fica FORA do `par` porque todo ramo de um `par` tem de ser infinito — e este
+ * acontece uma vez só.) */
+if me == ROOT then
+    parent = BASESTATION;           // o pai da raiz é a basestation
+    myHops = 0;                     // a raiz é o nível zero da árvore
+    beacon.type   = T_SETUP;
+    beacon.source = me;
+    beacon.target = BROADCAST;
+    beacon.hops   = 0;
+    qPut(beacon);                   // dispara o flood que monta a árvore
+end
+
+par do
+    /* =====================================================================
+     * (A) A FILA — um consumidor só, para o rádio nunca ter dois envios ao mesmo tempo.
+     *
+     * O laço INTERNO drena a fila até `qGet` dizer que não há mais nada; o
+     * EXTERNO então dorme em Q_READY, que acorda quando algo entra numa fila
+     * VAZIA. Um envio por vez: `await SEND_DONE` antes de pegar o próximo.
+     *
+     * Drenar ANTES de dormir não é estilo: o anúncio do flood já está na fila
+     * quando este laço começa, e Q_READY não avisa sobre o que já entrou.
+     *
+     * ===================================================================== */
+    loop do
+        loop do
+            if qGet(outMsg) != SUCCESS then
+                break;                  // fila vazia: vai dormir em Q_READY
+            end
+            emit SEND(outMsg);
+            await SEND_DONE;
+            /* >>> A pausa entre envios é FIXA, e isso é ingênuo: todos os nós
+             * drenam no mesmo ritmo e voltam a colidir. Pensem em variar por
+             * nó, por profundidade na árvore, ou conforme o tamanho da fila. <<< */
+            /* ATENÇÃO NA RAIZ: o pai dela é a basestation, e a basestation só repassa
+             * ao computador uma mensagem a cada ~95 ms (~10 por segundo). Cada envio já
+             * custa ~48 ms além desta pausa. Com uma pausa menor que ~50 ms na raiz, a
+             * basestation descarta em silêncio até METADE do que chega, e o SEND_ACK
+             * volta TRUE mesmo assim (medido em 2026-10-21, B-188). */
+            await PAUSA_FILA;
+        end
+        await Q_READY;                  // fila vazia: espera chegar trabalho novo
+    end
+with
+    /* =====================================================================
+     * (B1) O FLOOD — só as mensagens de SETUP chegam aqui.
+     *
+     * `await RECEIVE(T_SETUP)` filtra por tipo. Por isso este ramo pode esperar
+     * à vontade sem prejudicar a recepção de dados: quem cuida deles é o ramo
+     * (B2), que roda em paralelo e continua parado no seu próprio await.
+     * Separar os laços de recepção por tipo de mensagem é o que torna a espera
+     * aleatória abaixo barata.
+     * ===================================================================== */
+    loop do
+        rx = await RECEIVE(T_SETUP);
+
+        /* O PRIMEIRO que me alcança vira meu pai. Quem chegar depois é
+         * ignorado — é isso que faz a árvore. */
+        if parent == NO_PARENT then
+            parent = rx.source;
+            myHops = rx.hops + 1;       // a minha profundidade: a do anunciante, mais um
+
+            /* >>> ESPERA ALEATÓRIA antes de repassar. Sem ela, todos os nós que
+             * ouviram o mesmo anúncio repassam no mesmo instante e as
+             * transmissões se destroem. `random()` devolve 0..65535; o resto
+             * por 200 dá 0..199 ms. Experimentem outras faixas. <<< */
+            await (random() % 200)ms;
+
+            beacon.type   = T_SETUP;
+            beacon.source = me;
+            beacon.target = BROADCAST;
+            beacon.hops   = myHops;     // quem me ouvir fica um nível abaixo de mim
+            qPut(beacon);               // repasso o anúncio aos meus vizinhos
+        end
+    end
+with
+    /* =====================================================================
+     * (B2) OS DADOS — roteamento salto a salto.
+     * ===================================================================== */
+    loop do
+        rx = await RECEIVE(T_DATA);
+
+        /* Só encaminho o que foi endereçado a mim: sou o próximo salto. */
+        if rx.target == me then
+            /* [solução v3e] DUPLICATA: a retentativa sai logo depois da original,
+             * então comparo só com a última leitura que repassei. */
+            if rx.origin != uOrig or rx.seq != uSeq then
+                uOrig = rx.origin;
+                uSeq  = rx.seq;
+                if me == ROOT then
+                    emit LED2(TOGGLE);      // pisca quando um dado chega na raiz
+                end
+                rx.source = me;             // eu viro o remetente do próximo salto
+                rx.target = parent;         // e mando rumo à raiz (a raiz manda à base)
+                qPut(rx);
+            end
+        end
+    end
+with
+    /* =====================================================================
+     * (C) A LEITURA PERIÓDICA — todo nó gera dado, inclusive quem só roteia.
+     * ===================================================================== */
+    /* [solução] FASE POR ID: um atraso único, só uma vez, antes do laço.
+     * O período continua 10 s; o que muda é QUANDO dentro dos 10 s cada nó gera.
+     * IDs da grade são linha*10+coluna (11..99), então o índice 0..80 é único
+     * por nó e vira um slot de SLOT_MS. Vizinhos ficam em slots diferentes. */
+    emit LED1(ON);                      // marcador
+    if me >= 11 then
+        fase = ((me / 10) - 1) * COLS + ((me % 10) - 1);
+        await (fase * SLOT_MS)ms;
+    end
+    loop do
+        await PERIODO;                  /* NÃO MUDAR no Baseline */
+        if parent != NO_PARENT then     // só gero se já tenho para onde mandar
+            emit REQ_TEMP();
+            sample.temp   = await TEMP;
+            sample.type   = T_DATA;
+            sample.source = me;
+            sample.target = parent;
+            sample.origin = me;
+            seqNo         = seqNo + 1;
+            sample.seq    = seqNo;
+            sample.gen    = getTime();  // carimba a geração, para medir latência
+            /* >>> Todos acordam do `await PERIODO` praticamente juntos e
+             * enfileiram no mesmo instante. É O PROBLEMA CENTRAL do desafio.
+             * O período de GERAÇÃO é fixo; o que é seu é QUANDO cada envio
+             * sai da fila. <<< */
+            qPut(sample);
+        end
+    end
+end

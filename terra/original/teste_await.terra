@@ -1,0 +1,27 @@
+#include "/app/terrac/TerraNet.defs"
+/* TESTE: `await (expressão)ms` funciona no TerraSim?
+ * Rode numa 4x4, Speed baixa, modo View. Cada nó espera (índice x 500 ms):
+ *   LED0 acende após a espera com EXPRESSÃO   -> await (n * 500)ms
+ *   LED1 acende após a espera com CONSTANTE   -> n vezes await 500ms
+ * Se o LED1 acende em cascata (11, 12, 13...) e o LED0 acende em todos ao mesmo
+ * tempo logo no início, o await com expressão está sendo ignorado. */
+var ushort me = getNodeId();
+var ushort n  = ((me / 10) - 1) * 4 + ((me % 10) - 1);   // 0..15 na 4x4
+var ushort k  = n;
+par/and do
+    await (n * 500)ms;
+    emit LED0(ON);
+with
+    loop do
+        if k == 0 then
+            break;
+        end
+        await 500ms;
+        k = k - 1;
+    end
+    emit LED1(ON);
+end
+loop do
+    await 1s;
+    emit LED2(TOGGLE);
+end

@@ -1,0 +1,151 @@
+Relatório - Mini projeto Terra (INF1350)
+João Miguel da Costa Araujo - 2410828
+
+
+1. Objetivo
+
+Reduzir a perda de leituras de temperatura roteadas até a basestation,
+ajustando apenas o momento em que cada nó transmite. A versão final entregou
+100% das leituras nas redes 4x4, 8x8 e 9x9, contra 78,8% do esqueleto na 8x8.
+
+O esqueleto já vinha com a árvore montada por inundação (o pai de cada nó é o
+primeiro que o alcança), o roteamento salto a salto até o nó 11 e uma fila com
+um único consumidor e pausa fixa de 50 ms entre envios. O que fiz foi o
+escalonamento dos envios: a fase por ID, o ACK com retentativa e o descarte da
+cópia que a retentativa cria.
+
+Mantive as restrições do enunciado: período de geração de 10 s e mensagem no
+formato do esqueleto (origin, seq, temp, gen).
+
+
+2. Diagnóstico
+
+No esqueleto, todos os nós acordam do "await 10s" no mesmo instante e
+enfileiram a leitura juntos. Na 8x8, isso dá uma rajada de 64 envios a cada
+ciclo: vizinhos transmitem ao mesmo tempo e colidem, e a fila da raiz enche.
+
+Todos os 64 nós chegavam à base, então o problema era contenção, não
+cobertura. A perda crescia com a distância da raiz, e o pior nó entregou só 21%.
+
+
+3. Versões
+
+Cada versão acrescenta uma ideia, medida separadamente na rede 8x8.
+
+v1 - Fase por ID
+
+Cada nó espera uma vez, antes do laço de leitura, um atraso proporcional ao
+seu índice na grade. O ID é linha*10 + coluna, e a conta abaixo gera um índice
+único de 0 a 80. Cada índice vale um slot de 120 ms. O período continua 10 s,
+mas as gerações ficam espalhadas pelo ciclo.
+
+    if me >= 11 then
+        fase = ((me / 10) - 1) * COLS + ((me % 10) - 1);   // COLS = 9
+        await (fase * SLOT_MS)ms;                          // SLOT_MS = 120
+    end
+
+Com isso a entrega na 8x8 subiu de 78,8% para 96,1%, sem nenhuma mensagem a
+mais na rede.
+
+v2 - Pausa da fila por nó e flood repetido (descartada)
+
+Em cima da v1, a raiz ficou com uma pausa fixa de 55 ms entre envios, por
+causa do limite da basestation, e os outros nós passaram a sortear uma pausa
+de 10 a 49 ms. Cada nó também passou a repetir o anúncio do flood uma vez.
+
+    if me == ROOT then
+        await (PAUSA_RAIZ)ms;
+    else
+        pausa = 10 + (random() + me * 37) % 40;
+        await (pausa)ms;
+    end
+
+A entrega ficou em 95,7%, dentro da variação normal entre corridas. A fase já
+tinha desalinhado os envios e todos os nós já tinham pai, então as duas
+mudanças não tinham o que corrigir e foram descartadas.
+
+v3e - ACK com retentativa e descarte de repetição (versão final)
+
+Em cima da v1, cada envio passa a pedir confirmação e é repetido até 3 vezes.
+O flood (broadcast) e a raiz continuam com SEND simples: broadcast não tem
+ACK, e o ACK da basestation volta TRUE mesmo quando ela descarta a mensagem.
+
+    loop do
+        emit SEND_ACK(outMsg);
+        ok = await SEND_DONE_ACK;
+        tentativa = tentativa + 1;
+        if ok == TRUE then break; end
+        if tentativa >= 3 then break; end
+        await (random() % 100)ms;
+    end
+
+Quando o ACK se perde na volta, o vizinho recebe a mesma leitura duas vezes.
+Como a cópia sai logo depois da original, basta comparar com a última leitura
+repassada, o que ocupa só 4 bytes de RAM:
+
+    if rx.origin != uOrig or rx.seq != uSeq then
+        uOrig = rx.origin;
+        uSeq  = rx.seq;
+        rx.source = me;
+        rx.target = parent;
+        qPut(rx);
+    end
+
+Com isso a entrega na 8x8 chegou a 100% em duas corridas, sem nenhuma
+repetição.
+
+
+4. Dificuldade
+
+As primeiras versões com ACK e descarte rodavam nos nós, mas o Deploy
+terminava com o erro "1 node stopped before the end". Para achar a causa,
+testei uma mudança por vez:
+
+- v1 + ACK: o Deploy passou.
+- v1 + descarte mínimo, sem ACK: passou.
+- v1 + ACK + descarte guardando as leituras em vetor: falhou.
+- v1 + ACK + descarte guardando 3 leituras em variáveis simples: falhou.
+- v1 + ACK + descarte mínimo (a v3e): passou.
+
+Só a combinação do ACK com um descarte maior falhava. Minha hipótese é um
+limite de tamanho do programa na disseminação, mas não consegui confirmar. A
+solução foi reduzir o descarte a uma única comparação.
+
+
+5. Resultados
+
+A v3e entregou 100% nas três redes, sem repetições e com latência menor que a
+do esqueleto.
+
+Na rede 8x8, a entrega foi de 78,8% no esqueleto, 96,1% na v1, 95,7% na v2 e
+100% na v3e. A latência mediana caiu de 427 ms no esqueleto para 222 ms na v1
+e ficou em 210 ms na v3e (p90 de 757, 400 e 378 ms, respectivamente).
+
+Na 4x4, o esqueleto já entregava 97,4%, e todas as versões chegaram a 100%. Na
+9x9, testada só com a v3e, a entrega também foi de 100%. Nenhuma versão teve
+leituras repetidas.
+
+Entrega é a média, por nó, dos seq recebidos sobre os esperados. A latência é
+relativa: a entrega mais rápida de cada nó conta como zero. Calculei os
+números a partir dos logs exportados do TerraSim. Os logs da 8x8 e da 9x9
+foram cortados em 1000 mensagens, cerca de 2 a 2,7 minutos de execução.
+
+
+6. Conclusão
+
+Coordenar os envios no tempo resolveu a maior parte do problema: a fase por ID
+somou 17,3 pontos na 8x8 sem nenhuma mensagem extra. O ACK fechou os 3,9
+pontos restantes sem piorar a latência, e os ajustes locais da v2 não
+trouxeram ganho.
+
+Na 9x9 a solução trabalha perto do limite. A raiz recebe 8,1 mensagens por
+segundo, perto do teto de cerca de 10 da basestation, e os slots ocupam 9,7
+dos 10 s do ciclo. Uma grade maior exigiria slots mais estreitos, e a
+basestation viraria o gargalo. Como próximos passos, daria para escolher o pai
+pelo menor número de saltos e usar slots por camada da árvore.
+
+Usei os conceitos da disciplina: trilhas paralelas com par, await e emit
+(Céu-T), operações split-phase (SEND e SEND_DONE, REQ_TEMP e TEMP), a fila com
+qPut, qGet e Q_READY, random() e a confirmação com SEND_ACK e SEND_DONE_ACK. A
+única ideia de fora dos slides foi repetir o anúncio do flood, testada na v2 e
+descartada.
